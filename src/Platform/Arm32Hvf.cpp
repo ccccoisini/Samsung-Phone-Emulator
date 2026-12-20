@@ -240,6 +240,81 @@ static bool SyncContext(hv_vcpu_t cpu, CpuState::Core& core)
     return true;
 }
 
+static bool ReadLogMemory(CpuState::Core& reader, Types::U64 address, void* destination, std::size_t bytes)
+{
+    auto* output = static_cast<Types::U8*>(destination);
+    while (bytes)
+    {
+        Mmu::TranslationResult translated = {};
+        Mmu::FaultInfo fault = {};
+        const std::size_t chunk = bytes < 4096 - (address & 4095) ? bytes : 4096 - (address & 4095);
+        if (!Types::IsOk(Mmu::Translate(reader, address, Types::AccessType::Read, translated, fault)) || translated.device ||
+            !Types::IsOk(Memory::ReadBlock(translated.physicalAddress, output, chunk))) return false;
+        address += chunk;
+        output += chunk;
+        bytes -= chunk;
+    }
+    return true;
+}
+
+// Optional host-side observation of liblog's writev packets. It reads only
+// selected diagnostic tags and never changes guest registers or memory.
+static void TraceGuestLog(hv_vcpu_t cpu, Types::U32 coreIndex)
+{
+    static const bool enabled = std::getenv("DM2Q_TRACE_GUEST_LOG") != nullptr;
+    if (!enabled) return;
+    Types::U64 syscall = 0, address = 0, count = 0, result = 0;
+    if (hv_vcpu_get_reg(cpu, HV_REG_X8, &syscall) != HV_SUCCESS || syscall != 66 ||
+        hv_vcpu_get_reg(cpu, HV_REG_X1, &address) != HV_SUCCESS ||
+        hv_vcpu_get_reg(cpu, HV_REG_X2, &count) != HV_SUCCESS || count < 4 || count > 8 ||
+        hv_vcpu_get_reg(cpu, HV_REG_X0, &result) != HV_SUCCESS || static_cast<Types::I64>(result) <= 0) return;
+    Mmu::Context context = {};
+    if (hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_TTBR0_EL1, &context.ttbr0) != HV_SUCCESS ||
+        hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_TTBR1_EL1, &context.ttbr1) != HV_SUCCESS ||
+        hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_TCR_EL1, &context.tcr) != HV_SUCCESS ||
+        hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_MAIR_EL1, &context.mair) != HV_SUCCESS ||
+        hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_SCTLR_EL1, &context.sctlr) != HV_SUCCESS) return;
+    context.enabled = (context.sctlr & 1) != 0;
+    context.asid = static_cast<Types::U16>(((context.tcr & (1ULL << 22)) ? context.ttbr1 : context.ttbr0) >> 48);
+    struct RestoreContext
+    {
+        Types::U32 index;
+        Mmu::Context previous;
+        ~RestoreContext() { Mmu::SetContext(index, previous); }
+    } restore{coreIndex, Mmu::GetContext(coreIndex)};
+    Mmu::SetContext(coreIndex, context);
+    CpuState::Core reader = {};
+    reader.coreIndex = coreIndex;
+    reader.currentEl = 0;
+    struct Iovec { Types::U64 address, bytes; } vectors[8] = {};
+    if (!ReadLogMemory(reader, address, vectors, count * sizeof(Iovec)) ||
+        vectors[0].bytes != 11 || vectors[1].bytes != 1 || vectors[2].bytes < 2 || vectors[2].bytes > 128) return;
+    char tag[129] = {};
+    if (!ReadLogMemory(reader, vectors[2].address, tag, vectors[2].bytes) || tag[vectors[2].bytes - 1] != 0) return;
+    static const char* const diagnosticTags[] = {
+        "vold", "fs_mgr", "libfs_mgr", "keystore2", "AndroidRuntime", "SystemServer",
+        "ActivityManager", "ActivityTaskManager", "WindowManager", "PackageManager",
+        "SurfaceFlinger", "SetupWizard", "AdbDebuggingManager", "UsbDeviceManager", "UsbHandler",
+        "adbd", "adbd_auth"
+    };
+    bool selected = false;
+    for (const char* diagnosticTag : diagnosticTags)
+        if (std::strcmp(tag, diagnosticTag) == 0) { selected = true; break; }
+    if (!selected) return;
+    char message[4097] = {};
+    std::size_t used = 0;
+    for (Types::U64 index = 3; index < count && used < sizeof(message) - 1; ++index)
+    {
+        const std::size_t available = sizeof(message) - 1 - used;
+        const std::size_t bytes = vectors[index].bytes < available ? vectors[index].bytes : available;
+        if (!ReadLogMemory(reader, vectors[index].address, message + used, bytes)) return;
+        used += bytes;
+    }
+    for (std::size_t index = 0; index < used && message[index]; ++index)
+        if (static_cast<unsigned char>(message[index]) < 32 && message[index] != '\n' && message[index] != '\t') message[index] = '?';
+    LOG_INFO(Log::Category::Machine, "guest-log %s: %s", tag, message);
+}
+
 static bool SyncFloating(hv_vcpu_t cpu, bool toNative)
 {
     for (Types::U32 index = 0; index < 16; ++index)
@@ -303,8 +378,11 @@ bool Arm32Hvf::HandleReturn(hv_vcpu_t cpu, CpuState::Core& core)
     if (gSavedStateValid) saved = gSavedState;
     gSavedStateValid = false;
     if (!(saved & 0x10))
+    {
+        if ((saved & 31) == 0) TraceGuestLog(cpu, core.coreIndex);
         return Check(hv_vcpu_set_reg(cpu, HV_REG_CPSR, saved), "native return state") &&
                Check(hv_vcpu_set_reg(cpu, HV_REG_PC, target), "native return address");
+    }
     if ((saved & 31) != 0x10 || target > 0xFFFFFFFF)
     {
         std::snprintf(gError, sizeof(gError), "unsupported ARM32 return mode 0x%llx", static_cast<unsigned long long>(saved));

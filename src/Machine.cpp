@@ -2879,9 +2879,44 @@ Types::Status Machine::Initialise(const Machine::Config& config)
     const bool recovery = gBootMode == Machine::BootMode::Recovery;
     std::vector<Types::U8> recoveryKernel;
     std::vector<Types::U8> recoveryRamdisk;
+    Types::U64 recoveryBootconfigBytes = 0;
 
     if (recovery && !ReadRecoveryImage(config.diskPath, recoveryKernel, recoveryRamdisk))
         return Fail(Machine::Stage::Image, "the recovery partition holds no bootable image");
+
+    if (recovery && config.initrdPath)
+    {
+        // The legacy recovery image has its own ramdisk, but vendor bootconfig
+        // still supplies the board identity and USB controller. Losing it makes
+        // init import init.recovery.unknown.rc instead of the board's init file.
+        if (recoveryRamdisk.size() >= Machine::BOOTCONFIG_TRAILER_BYTES)
+        {
+            const auto* trailer = recoveryRamdisk.data() + recoveryRamdisk.size() - Machine::BOOTCONFIG_TRAILER_BYTES;
+            if (std::memcmp(trailer + 8, Machine::BOOTCONFIG_MAGIC, Machine::BOOTCONFIG_MAGIC_BYTES) == 0)
+            {
+                const Types::U64 bytes = Types::U64(ReadLittle32(trailer)) + Machine::BOOTCONFIG_TRAILER_BYTES;
+                if (bytes <= recoveryRamdisk.size() && bytes <= Machine::BOOTCONFIG_MAX_BYTES) recoveryBootconfigBytes = bytes;
+            }
+        }
+        if (!recoveryBootconfigBytes)
+        {
+            Types::U64 sourceBytes = 0;
+            status = FileSize(config.initrdPath, sourceBytes);
+            if (!Types::IsOk(status)) return FailStatus(Machine::Stage::Image, "vendor bootconfig source could not be read", status);
+            recoveryBootconfigBytes = BootconfigBlockBytes(config.initrdPath, sourceBytes);
+            if (recoveryBootconfigBytes)
+            {
+                const int descriptor = open(config.initrdPath, O_RDONLY | O_CLOEXEC);
+                if (descriptor < 0) return Fail(Machine::Stage::Image, "vendor bootconfig source could not be opened");
+                const std::size_t start = recoveryRamdisk.size();
+                recoveryRamdisk.resize(start + recoveryBootconfigBytes);
+                const bool copied = ReadAt(descriptor, sourceBytes - recoveryBootconfigBytes,
+                                           recoveryRamdisk.data() + start, recoveryBootconfigBytes);
+                close(descriptor);
+                if (!copied) return Fail(Machine::Stage::Image, "vendor bootconfig could not be copied to recovery");
+            }
+        }
+    }
 
     if (config.kernelPath)
     {
@@ -2969,6 +3004,8 @@ Types::Status Machine::Initialise(const Machine::Config& config)
         }
 
         RemoveCommandLineToken(commandLineBuffer, Machine::NORMAL_BOOT_TOKEN);
+        if (!AppendCommandLine(commandLineBuffer, commandLine, "androidboot.mode=recovery"))
+            return Fail(Machine::Stage::Image, "the command line has no room for the recovery boot mode");
         LOG_INFO(Log::Category::General, "machine: booting the recovery partition's boot image (%zu byte kernel, %zu byte ramdisk)",
                  recoveryKernel.size(), recoveryRamdisk.size());
     }
@@ -3008,7 +3045,7 @@ Types::Status Machine::Initialise(const Machine::Config& config)
         Types::U32 overlayBytes = 0;
         Types::U64 overlayStart = 0;
         const Types::U64 fileBytes = gBoot.initrdBytes;
-        const Types::U64 bootconfigBytes = recovery ? 0 : BootconfigBlockBytes(config.initrdPath, fileBytes);
+        const Types::U64 bootconfigBytes = recovery ? recoveryBootconfigBytes : BootconfigBlockBytes(config.initrdPath, fileBytes);
 
         if (config.adbTransport && !recovery)
         {
