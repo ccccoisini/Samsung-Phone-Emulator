@@ -780,6 +780,8 @@ UsbHost::Config UsbHost::DefaultConfig()
 
     config.controller = Dwc3::DefaultConfig();
     config.cableAttached = true;
+    if (const char* cable = std::getenv(UsbHost::CABLE_ATTACHED_ENV))
+        config.cableAttached = std::strcmp(cable, "0") != 0;
     config.listenOnHost = true;
     config.announceToServer = true;
     config.adbPort = UsbHost::DEFAULT_ADB_PORT;

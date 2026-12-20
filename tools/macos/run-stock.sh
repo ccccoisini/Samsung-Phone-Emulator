@@ -28,6 +28,9 @@ fi
 keybox="${DM2Q_KEYBOX:-tools/macos/aosp-keybox.xml}"
 DM2Q_GPU_BACKEND="${DM2Q_GPU_BACKEND:-metal}"
 export DM2Q_GPU_BACKEND
+# Start with a virtual host attached; dm2q-ctl.py can unplug/replug the cable.
+DM2Q_USB_CABLE_ATTACHED="${DM2Q_USB_CABLE_ATTACHED:-1}"
+export DM2Q_USB_CABLE_ATTACHED
 if [ -z "${DM2Q_EFS_PARTITION:-}" ] && [ -f "$firmware/boot.json" ]; then
     DM2Q_EFS_PARTITION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("efs_partition", "efs"))' "$firmware/boot.json")"
     export DM2Q_EFS_PARTITION

@@ -9,6 +9,7 @@ namespace UsbHost
     static constexpr Types::U32 LAST_EMULATOR_ADB_PORT = 5585;
     static constexpr Types::U32 ADB_SERVER_PORT = 5037;
     static constexpr const char* ADB_PORT_ENV = "DM2Q_USB_ADB_PORT";
+    static constexpr const char* CABLE_ATTACHED_ENV = "DM2Q_USB_CABLE_ATTACHED";
     static constexpr const char* ADB_SERVER_PORT_ENV = "ANDROID_ADB_SERVER_PORT";
     static constexpr const char* EMULATOR_REGISTRATION = "host:emulator:";
 

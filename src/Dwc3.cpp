@@ -9,6 +9,7 @@
 #include "SocMap.hpp"
 
 #include <cstring>
+#include <cstdlib>
 
 struct Dwc3State
 {
@@ -41,6 +42,19 @@ static Dwc3::Config activeConfig;
 static Irq::Line interruptLine = Irq::INVALID_LINE;
 static Irq::Line powerLine = Irq::INVALID_LINE;
 static bool initialised = false;
+
+static bool TraceEnabled()
+{
+    static const bool enabled = std::getenv("DM2Q_TRACE_USB") != nullptr;
+    return enabled;
+}
+
+static void TraceRegister(const char* operation, Types::U64 offset, Types::U32 value)
+{
+    if (TraceEnabled())
+        LOG_INFO(Log::Category::Device, "dwc3 trace: %s 0x%llx=0x%08x attached=%u connected=%u pending=%u",
+                 operation, static_cast<unsigned long long>(offset), value, state.attached, state.connected, state.eventPending);
+}
 
 static Types::U32 Core(Types::U64 offset)
 {
@@ -177,6 +191,8 @@ static Types::U32 ComposeDsts()
     Types::U32 value = Dwc3::DSTS_RXFIFOEMPTY | (LinkState() << Dwc3::DSTS_USBLNKST_SHIFT) | Dwc3::DSTS_HIGHSPEED;
 
     if ((Core(Dwc3::DCTL) & Dwc3::DCTL_RUN_STOP) == 0) value |= Dwc3::DSTS_DEVCTRLHLT | Dwc3::DSTS_COREIDLE;
+    // No link leaves the enabled controller idle, even before software halts it.
+    else if (state.connected == 0) value |= Dwc3::DSTS_COREIDLE;
 
     return value;
 }
@@ -465,6 +481,9 @@ static void Connect()
 {
     if (state.connected != 0) return;
     if (state.attached == 0) return;
+    // The board withdraws VBUS before stopping the peripheral. A live host
+    // cable and RUN_STOP alone cannot reconnect the device during that interval.
+    if ((Glue(Dwc3::QSCRATCH_HS_PHY_CTRL) & Dwc3::HS_PHY_VBUS_VALID) == 0) return;
     if ((Core(Dwc3::DCTL) & Dwc3::DCTL_RUN_STOP) == 0) return;
 
     state.connected = 1;
@@ -547,6 +566,8 @@ static Types::U32 ReadCore(Types::U64 offset)
 
 static void WriteCore(Types::U64 offset, Types::U32 value)
 {
+    if (offset == Dwc3::DCTL || offset == Dwc3::GCTL || offset == Dwc3::GUSB2PHYCFG0 || offset == Dwc3::GUSB3PIPECTL0)
+        TraceRegister("write", offset, value);
     if (offset == Dwc3::GSNPSID || offset == Dwc3::VER_NUMBER || offset == Dwc3::VER_TYPE) return;
     if (offset >= Dwc3::GHWPARAMS0 && offset <= Dwc3::GHWPARAMS7) return;
     if (offset == Dwc3::GHWPARAMS8 || offset == Dwc3::DSTS) return;
@@ -613,6 +634,8 @@ static void WriteCore(Types::U64 offset, Types::U32 value)
 
 static void WriteGlue(Types::U64 offset, Types::U32 value)
 {
+    if (offset == Dwc3::PWR_EVNT_IRQ_STAT || offset == Dwc3::PWR_EVNT_IRQ_MASK || offset == Dwc3::QSCRATCH_HS_PHY_CTRL)
+        TraceRegister("write", offset, value);
     if (offset == Dwc3::PWR_EVNT_IRQ_STAT)
     {
         SetGlue(offset, Glue(offset) & ~value);
@@ -621,6 +644,12 @@ static void WriteGlue(Types::U64 offset, Types::U32 value)
     }
 
     SetGlue(offset, value);
+
+    if (offset == Dwc3::QSCRATCH_HS_PHY_CTRL)
+    {
+        if ((value & Dwc3::HS_PHY_VBUS_VALID) != 0) Connect();
+        else Disconnect();
+    }
 
     if (offset == Dwc3::PWR_EVNT_IRQ_MASK) UpdatePowerInterrupt();
 }
@@ -739,6 +768,12 @@ Types::U64 Dwc3::Read(Types::U64 offset, Types::AccessSize size, Types::Status& 
 
     if (aligned >= Dwc3::CORE_START && aligned < Dwc3::CORE_END) value = ReadCore(aligned);
     if (aligned >= Dwc3::GLUE_START && aligned < Dwc3::GLUE_END) value = Glue(aligned);
+
+    if (TraceEnabled() && aligned == Dwc3::DSTS)
+    {
+        static Types::U32 previous = ~0u;
+        if (value != previous) { TraceRegister("read", aligned, value); previous = value; }
+    }
 
     return value >> shift;
 }

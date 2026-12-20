@@ -58,6 +58,7 @@ namespace Dwc3
 
     static constexpr Types::U64 QSCRATCH_HS_PHY_CTRL = 0xF8810;
     static constexpr Types::U64 QSCRATCH_SS_PHY_CTRL = 0xF8830;
+    static constexpr Types::U32 HS_PHY_VBUS_VALID = 1u << 20;
     static constexpr Types::U64 PWR_EVNT_IRQ_STAT = 0xF8858;
     static constexpr Types::U64 PWR_EVNT_IRQ_MASK = 0xF885C;
 
