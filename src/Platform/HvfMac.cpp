@@ -29,6 +29,8 @@
 #include "Devices.hpp"
 #include "EfsOverlay.hpp"
 #include "ExitStats.hpp"
+#include "Decoder.hpp"
+#include "Interpreter.hpp"
 
 #include <Hypervisor/Hypervisor.h>
 #include <mach/mach.h>
@@ -170,6 +172,9 @@ struct NativeCore
     bool started;
     bool running;
     bool restored;
+    bool emulateKernelMte;
+    Types::U64 syncVector;
+    Types::U64 mteInstructions;
     std::thread thread;
 };
 static NativeCore gCores[Types::NUM_CORES];
@@ -431,6 +436,114 @@ static bool UsesArm32(Types::U32 index)
     return Machine::ActiveConfig().interpretArm32 && ((gArm32CoreMask >> index) & 1u) != 0;
 }
 
+// HVF injects instructions missing from the host directly into the guest's
+// undefined-instruction vector. Linux can execute MTE arithmetic in its slab
+// allocator even when the virtual CPU has no allocation-tag storage. Reserve
+// breakpoint 5 for the EL1h synchronous vector, alongside ARM32's slots 0..4.
+// Only register-only MTE instructions are handled here; other exceptions still
+// enter the guest handler. This does not advertise MTE2 or emulate tag checks.
+static bool UpdateKernelMteVector(NativeCore& native)
+{
+    if (!native.emulateKernelMte) return true;
+    Types::U64 vector = 0, control = 0;
+    if (!Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_VBAR_EL1, &vector), "MTE exception vector")) return false;
+    if (!vector) return true;
+    vector += 0x200;
+    if (vector != native.syncVector)
+    {
+        if (!Check(hv_vcpu_set_sys_reg(native.id, HV_SYS_REG_DBGBVR5_EL1, vector), "MTE vector breakpoint") ||
+            !Check(hv_vcpu_set_sys_reg(native.id, HV_SYS_REG_DBGBCR5_EL1, 0x1E7), "enable MTE vector breakpoint")) return false;
+        native.syncVector = vector;
+    }
+    // Guest debug-register initialization may clear the physical breakpoint.
+    if (!Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_DBGBCR5_EL1, &control), "MTE breakpoint control")) return false;
+    if (!(control & 1) && !Check(hv_vcpu_set_sys_reg(native.id, HV_SYS_REG_DBGBCR5_EL1, 0x1E7), "restore MTE breakpoint")) return false;
+    if (!Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_MDSCR_EL1, &control), "MTE debug control")) return false;
+    return (control & 0xA000) == 0xA000 ||
+           Check(hv_vcpu_set_sys_reg(native.id, HV_SYS_REG_MDSCR_EL1, control | 0xA000), "enable MTE interception");
+}
+
+static bool ReadNativeInstruction(NativeCore& native, CpuState::Core& core, Types::U64 address, Types::U32& word)
+{
+    Mmu::Context context = {};
+    if (!Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_TTBR0_EL1, &context.ttbr0), "instruction TTBR0") ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_TTBR1_EL1, &context.ttbr1), "instruction TTBR1") ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_TCR_EL1, &context.tcr), "instruction TCR") ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_MAIR_EL1, &context.mair), "instruction MAIR") ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_SCTLR_EL1, &context.sctlr), "instruction SCTLR")) return false;
+    context.enabled = (context.sctlr & 1) != 0;
+    context.asid = static_cast<Types::U16>(((context.tcr & (1ULL << 22)) ? context.ttbr1 : context.ttbr0) >> 48);
+    Mmu::SetContext(core.coreIndex, context);
+    Mmu::TranslationResult result = {};
+    Mmu::FaultInfo fault = {};
+    return Types::IsOk(Mmu::TranslateCoherent(core, address, Types::AccessType::Execute, result, fault)) &&
+           !result.device && Types::IsOk(Memory::ReadBlock(result.physicalAddress, &word, sizeof(word)));
+}
+
+static bool HandleKernelMteVector(NativeCore& native, Types::U32 index)
+{
+    Types::U64 syndrome = 0, address = 0, saved = 0, stack = 0;
+    auto& core = Machine::CoreAt(index);
+    if (!SyncServiceRegisters(native, core, false) ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_ESR_EL1, &syndrome), "MTE guest syndrome") ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_ELR_EL1, &address), "MTE fault address") ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_SPSR_EL1, &saved), "MTE saved state") ||
+        !Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_SP_EL1, &stack), "MTE kernel stack")) return false;
+    Types::U32 word = 0;
+    Decoder::Instruction instruction = {};
+    if ((syndrome >> 26) == 0 && (saved & 31) == 5 && ReadNativeInstruction(native, core, address, word) &&
+        Types::IsOk(Decoder::Decode(word, instruction)))
+    {
+        const auto op = instruction.op;
+        const bool supported = op == Decoder::Op::Irg || op == Decoder::Op::Addg || op == Decoder::Op::Subg ||
+                               op == Decoder::Op::Gmi || op == Decoder::Op::Subp || op == Decoder::Op::Subps;
+        if (supported)
+        {
+            core.currentEl = 1;
+            core.spSel = 1;
+            core.sp[1] = stack;
+            CpuState::UnpackNzcv(core, static_cast<Types::U32>(saved));
+            const Types::U64 base = CpuState::ReadGprOrSp(core, instruction.rn);
+            if (op == Decoder::Op::Irg)
+            {
+                // AllocationTagAccessIsEnabled is false without MTE2: IRG's
+                // architectural result has a zero tag, not a random tag.
+                CpuState::WriteGprOrSp(core, instruction.rd, base & ~0x0F00000000000000ULL);
+            }
+            else
+            {
+                if (!Types::IsOk(Interpreter::Execute(core, instruction))) return FailExit(native, "MTE arithmetic emulation failed");
+                if (op == Decoder::Op::Addg || op == Decoder::Op::Subg)
+                    CpuState::WriteGprOrSp(core, instruction.rd,
+                        CpuState::ReadGprOrSp(core, instruction.rd) & ~0x0F00000000000000ULL);
+            }
+            if (++native.mteInstructions == 1)
+                LOG_INFO(Log::Category::Machine, "hvf: emulating EL1 MTE arithmetic at 0x%llx; allocation tags are unavailable",
+                         static_cast<unsigned long long>(address));
+            const Types::U64 state = (saved & ~0xF0000000ULL) | CpuState::PackNzcv(core);
+            return SyncServiceRegisters(native, core, true) &&
+                   Check(hv_vcpu_set_sys_reg(native.id, HV_SYS_REG_SP_EL1, core.sp[1]), "MTE result stack") &&
+                   Check(hv_vcpu_set_reg(native.id, HV_REG_CPSR, state), "MTE result state") &&
+                   Check(hv_vcpu_set_reg(native.id, HV_REG_PC, address + 4), "MTE result PC");
+        }
+    }
+    // Execute the vector's first instruction so the breakpoint is not hit
+    // again, then leave all real exception processing to the guest kernel.
+    if (!ReadNativeInstruction(native, core, native.syncVector, word)) return FailExit(native, "cannot read synchronous vector");
+    if ((word & 0xFF8003FFu) == 0xD10003FFu) // SUB SP, SP, #imm{, LSL #12}
+    {
+        const Types::U64 amount = Types::U64((word >> 10) & 0xFFF) << (((word >> 22) & 1) * 12);
+        return Check(hv_vcpu_set_sys_reg(native.id, HV_SYS_REG_SP_EL1, stack - amount), "guest exception stack") && AdvancePc(native);
+    }
+    if ((word & 0xFC000000u) == 0x14000000u) // B label
+    {
+        std::int64_t offset = word & 0x03FFFFFFu;
+        if (offset & 0x02000000) offset -= 0x04000000;
+        return Check(hv_vcpu_set_reg(native.id, HV_REG_PC, native.syncVector + offset * 4), "guest exception branch");
+    }
+    return FailExit(native, "unsupported synchronous vector prologue");
+}
+
 static bool HandleArm32Slice(NativeCore& native, Types::U32 index)
 {
     Types::U64 pc = 0;
@@ -451,6 +564,12 @@ static bool HandleExit(NativeCore& native, Types::U32 index, Types::U32 region, 
     if (native.exit->reason != HV_EXIT_REASON_EXCEPTION) return FailExit(native, "unexpected VM exit");
     const uint64_t syndrome = native.exit->exception.syndrome;
     const unsigned ec = syndrome >> 26;
+    if (ec == 0x30 && native.emulateKernelMte)
+    {
+        Types::U64 pc = 0;
+        if (!Check(hv_vcpu_get_reg(native.id, HV_REG_PC, &pc), "MTE vector PC")) return false;
+        if (pc == native.syncVector) return HandleKernelMteVector(native, index);
+    }
     if (ec == 0x30 && UsesArm32(index))
     {
         ++gBreakpointExits;
@@ -460,7 +579,7 @@ static bool HandleExit(NativeCore& native, Types::U32 index, Types::U32 region, 
         if (!Arm32Hvf::HandleReturn(native.id, Machine::CoreAt(index))) return FailExit(native, Arm32Hvf::LastError());
         return true;
     }
-    if (ec == 0x3C && UsesArm32(index))
+    if (ec == 0x3C && (UsesArm32(index) || native.emulateKernelMte))
     {
         Types::U64 pc = 0, state = 0, vector = 0;
         if (!Check(hv_vcpu_get_reg(native.id, HV_REG_PC, &pc), "guest debug PC") ||
@@ -604,7 +723,7 @@ static bool HandleExit(NativeCore& native, Types::U32 index, Types::U32 region, 
         auto& core = Machine::CoreAt(index);
         if (!SyncServiceRegisters(native, core, false)) return false;
         Types::Status status = Types::Status::Ok;
-        if (UsesArm32(index))
+        if (UsesArm32(index) || native.emulateKernelMte)
         {
             value = read || reg == 31 ? 0 : core.x[reg];
             if (Arm32Hvf::DebugRegister(native.id, encoding, read, value))
@@ -682,7 +801,7 @@ static void CaptureCore(NativeCore& native, Types::U32 index)
         image.iccValid[reg] = hv_gic_get_icc_reg(native.id, SNAPSHOT_ICC_REGS[reg], &image.icc[reg]) == HV_SUCCESS;
     hv_vcpu_get_vtimer_mask(native.id, &image.vtimerMasked);
     image.started = native.started;
-    if (UsesArm32(index)) Arm32Hvf::CaptureThread(image.arm32);
+    if (UsesArm32(index) || native.emulateKernelMte) Arm32Hvf::CaptureThread(image.arm32);
     image.captured = true;
 }
 
@@ -706,7 +825,7 @@ static bool ApplyCore(NativeCore& native, Types::U32 index)
         if (image.iccValid[reg] && hv_gic_set_icc_reg(native.id, SNAPSHOT_ICC_REGS[reg], image.icc[reg]) != HV_SUCCESS) ++refused;
     if (!Check(hv_vcpu_set_vtimer_offset(native.id, gCounterOrigin), "restore virtual counter origin") ||
         !Check(hv_vcpu_set_vtimer_mask(native.id, image.vtimerMasked), "restore virtual timer mask")) return false;
-    if (UsesArm32(index)) Arm32Hvf::RestoreThread(image.arm32);
+    if (UsesArm32(index) || native.emulateKernelMte) Arm32Hvf::RestoreThread(image.arm32);
     native.started = image.started;
     if (refused) LOG_INFO(Log::Category::Machine, "hvf: core %u kept %u registers the host refused to restore", index, refused);
     return true;
@@ -892,6 +1011,24 @@ static void RunCore(Types::U32 index)
         if (!Check(hv_vcpu_create(&native.id, &native.exit, nullptr), "create vCPU")) return;
         native.created = true;
         native.restored = false;
+        native.syncVector = 0;
+        native.mteInstructions = 0;
+        Types::U64 features = 0;
+        bool prepared = Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_ID_AA64PFR1_EL1, &features), "read MTE features");
+        native.emulateKernelMte = prepared && !Machine::ActiveConfig().bootChain && ((features >> 8) & 15) == 0;
+        if (native.emulateKernelMte)
+        {
+            prepared = Check(hv_vcpu_get_sys_reg(native.id, HV_SYS_REG_ID_AA64DFR0_EL1, &features), "read debug features");
+            if (prepared && ((features >> 12) & 15) < 5) prepared = Check(HV_UNSUPPORTED, "six breakpoints for MTE interception");
+            if (prepared) prepared = Check(hv_vcpu_set_trap_debug_exceptions(native.id, true), "trap MTE vector breakpoint") &&
+                                     Check(hv_vcpu_set_trap_debug_reg_accesses(native.id, true), "protect MTE breakpoint");
+        }
+        if (!prepared)
+        {
+            hv_vcpu_destroy(native.id);
+            native.created = false;
+            return;
+        }
         if (UsesArm32(index) && !Arm32Hvf::Enable(native.id))
         {
             FailExit(native, Arm32Hvf::LastError());
@@ -944,6 +1081,7 @@ static void RunCore(Types::U32 index)
         ExitStats::Kind kind = ExitStats::Kind::Other;
         while (true)
         {
+            if (!UpdateKernelMteVector(native)) { ran = false; break; }
             ran = Check(hv_vcpu_run(native.id), "run vCPU");
             while (ran && !gStop.load() && IsNativeReturn(native, index))
             {
@@ -954,6 +1092,7 @@ static void RunCore(Types::U32 index)
                     ran = false;
                     break;
                 }
+                if (!UpdateKernelMteVector(native)) { ran = false; break; }
                 ran = Check(hv_vcpu_run(native.id), "run vCPU");
             }
             region = Mmio::NO_INDEX;
