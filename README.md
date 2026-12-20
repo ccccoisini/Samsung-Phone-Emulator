@@ -51,6 +51,21 @@ Hypervisor entitlement.
 
 ## Firmware
 
+Firmware support is limited to the SM-S916B / SM8550 (Kalama v2). Other
+Samsung models need their own hardware implementation. In particular, the
+SM-F7210 B4Q firmware contains Cape/Waipio device trees and cannot currently
+boot Android on this emulator. See [the F7210 diagnostic results](docs/F7210-compatibility.md).
+
+Inspect a package without extracting it or creating a disk image:
+
+```sh
+python3 tools/build-firmware.py PATH/TO/FIRMWARE.zip --inspect
+```
+
+The JSON field `soc_compatible` only checks the SoC device tree, not whether
+Android can boot. Normal builds reject an incompatible SoC before writing
+any output files.
+
 No Samsung or Qualcomm firmware is distributed with this project. Build the
 boot inputs from your own copy of a stock firmware package (the `BL_`, `AP_`,
 `CP_` and `CSC_` archives):
@@ -80,10 +95,19 @@ Environment variables:
 | `DM2Q_GPU_BACKEND` | `metal` (default) or `software` |
 | `DM2Q_KEYBOX` | attestation keybox XML (default `tools/macos/aosp-keybox.xml`) |
 | `DM2Q_CAPTURE=1` | also write frames as PNG to `run-macos/` |
+| `DM2Q_EFS_PARTITION` | factory-data partition (`efs` or `sec_efs`); normally selected from the firmware's fstab by the builder |
+| `DM2Q_USB_CABLE_ATTACHED` | `1` (launcher default) attaches the virtual USB host; `0` starts detached |
+| `DM2Q_TRACE_GUEST_LOG=1` | optionally include selected guest storage and Android activity logs in host output |
+| `DM2Q_TRACE_USB=1` | log selected USB controller register changes for diagnostics |
 
 The working disk keeps sidecar files next to it (`.efs-overlay`, `.k250a`,
 `.hwvault`) that hold the factory efs data and secure-element state. Copy them
 together with the disk image.
+
+Local verification with SM-S916B build `S916BXXSAGZK4` has completed stock
+Recovery storage initialization and first-time setup, and reached the One UI
+home screen. See [the run report](docs/S916BXXSAGZK4-run.md) for the storage
+fix, launch instructions, verification and remaining hardware limitations.
 
 ### Controlling a running emulator
 
@@ -99,19 +123,48 @@ Touch screen and keyboard controls also work.
 
 ### adb
 
-Enable USB debugging in Developer options, then from the Mac:
+In Settings, enable Developer options by tapping the build number seven times,
+then enable USB debugging. If Samsung Auto Blocker prevents it, turn off Auto
+Blocker under Security and privacy first. Unlock the screen and accept the
+"Allow USB debugging?" computer authorization prompt.
+
+The virtual USB host normally registers the device as `emulator-5554`:
 
 ```sh
-adb connect 127.0.0.1:5555
+adb devices -l
+adb -s emulator-5554 shell
 ```
 
-Accept the "Allow USB debugging?" prompt on the emulated screen.
+Use the emulator serial shown by `adb devices -l` if another instance uses that
+port. If automatic registration is unavailable, connect to the bridge with
+`adb connect 127.0.0.1:5555` and use `-s 127.0.0.1:5555`; use one transport at
+a time. The bridge forwards the guest's USB ADB protocol with normal device
+authorization.
+
+### Wi-Fi internet access
+
+In Settings → Connections → Wi-Fi, select the built-in open network
+`EmulatorWiFi`. Guest traffic is forwarded through the Mac's network.
+The saved network reconnects automatically after Wi-Fi is toggled or the
+emulator is restarted. It uses `10.0.2.15/24`, gateway `10.0.2.2`, and virtual
+DNS server `10.0.2.3`.
+
+With an authorized ADB connection, the same setup can be performed with:
+
+```sh
+adb -s emulator-5554 shell cmd wifi connect-network EmulatorWiFi open
+adb -s emulator-5554 shell cmd wifi status
+```
+
+The supplied S916B build has been checked with DNS resolution, HTTPS requests,
+Android network validation and Chrome page loading; see the run report.
 
 ## Status
 
 Working: boot to home screen, setup wizard, display and touch, GPU (Vulkan and
 GLES), video decode, audio output path, storage encryption, lockscreen
-credentials, KeyMint/StrongBox key attestation, USB adb, camera enumeration,
+credentials, KeyMint/StrongBox key attestation, USB adb, Wi-Fi internet through
+`EmulatorWiFi`, camera enumeration,
 sensors, vibrator, thermal, snapshots.
 
 Not yet emulated or incomplete:
