@@ -7,7 +7,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import uuid
+import zipfile
 import zlib
 
 BLOCK = 4096
@@ -397,8 +399,11 @@ def parse_boot_image(path):
 
 
 def parse_vendor_boot(path):
-    data = read_file(path)
-    if data[:8] != b"VNDRBOOT": fail(path + " is not a vendor boot image")
+    return parse_vendor_boot_bytes(read_file(path), path)
+
+
+def parse_vendor_boot_bytes(data, source):
+    if data[:8] != b"VNDRBOOT": fail(source + " is not a vendor boot image")
 
     version, page_size = struct.unpack_from("<II", data, 8)
     if version != 4: fail("vendor_boot header version %d, expected 4" % version)
@@ -706,6 +711,50 @@ def select_base_dtb(blob):
     return chosen
 
 
+def inspect_firmware(zip_path):
+    """Read the vendor DTBs without extracting the multi-gigabyte AP archive."""
+    with zipfile.ZipFile(zip_path) as package:
+        archives = [name for name in package.namelist()
+                    if os.path.basename(name).startswith("AP_") and name.endswith(".tar.md5")]
+        if len(archives) != 1:
+            fail("expected one AP_*.tar.md5 in the zip, found %d" % len(archives))
+
+        with package.open(archives[0]) as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
+            for member in archive:
+                if not member.isfile(): continue
+                name = os.path.basename(member.name)
+                if name not in ("vendor_boot.img", "vendor_boot.img.lz4"): continue
+
+                with archive.extractfile(member) as image:
+                    data = image.read()
+                if name.endswith(".lz4"): data = decompress(data)
+                vendor = parse_vendor_boot_bytes(data, member.name)
+                trees = []
+                for tree_data in split_fdts(vendor["dtb"]):
+                    root, _ = parse_fdt(tree_data)
+                    model, msm_id = describe_tree(root)
+                    compatible = [value.decode() for value in root.properties.get("compatible", b"").split(b"\0")
+                                  if value]
+                    trees.append({"model": model, "msm_id": list(msm_id), "compatible": compatible})
+
+                if not trees: fail("vendor_boot contains no device trees")
+                return {"firmware": os.path.basename(zip_path), "ap_archive": archives[0],
+                        "emulator_model": "SM-S916B (dm2q), SM8550 / Kalama v2",
+                        "soc_compatible": any(tuple(tree["msm_id"][:2]) == KALAMA_V2_MSM_ID for tree in trees),
+                        "device_trees": trees}
+
+    fail("AP archive contains no vendor_boot.img or vendor_boot.img.lz4")
+
+
+def require_compatible_firmware(report):
+    if report["soc_compatible"]: return
+    found = "; ".join("%s (msm-id %s)" % (tree["model"], " ".join(hex(value) for value in tree["msm_id"]))
+                      for tree in report["device_trees"])
+    fail("unsupported firmware platform: %s. This emulator models %s. "
+         "A hardware port is required to boot this firmware; no disk image was created."
+         % (found, report["emulator_model"]))
+
+
 def parse_dtbo(path):
     data = read_file(path)
     magic, _, _, entry_size, entry_count, entries_offset = struct.unpack_from(">6I", data)
@@ -742,6 +791,18 @@ def bootconfig_block(text):
     return text + struct.pack("<II", len(text), checksum) + BOOTCONFIG_MAGIC
 
 
+def efs_partition_from_ramdisk(data):
+    for name in ("first_stage_ramdisk/fstab.qcom", "fstab.qcom"):
+        result = subprocess.run(["tar", "-xOf", "-", name], input=data, capture_output=True)
+        if result.returncode != 0: continue
+        for line in result.stdout.decode(errors="replace").splitlines():
+            fields = line.split()
+            if len(fields) < 3 or fields[0].startswith("#") or fields[1] != "/efs": continue
+            partition = fields[0].rsplit("/", 1)[-1]
+            if partition in ("efs", "sec_efs"): return partition
+    return None
+
+
 def build_boot_inputs(image_dir, output_dir, board_revision):
     step("building kernel, ramdisk, device tree and command line")
     boot = parse_boot_image(os.path.join(image_dir, "boot.img"))
@@ -752,12 +813,15 @@ def build_boot_inputs(image_dir, output_dir, board_revision):
     if kernel[56:60] != b"ARM\x64": fail("boot.img kernel is not an arm64 Image")
 
     ramdisk = bytearray()
+    efs_partition = None
 
     for entry in vendor["ramdisks"]:
         print("    vendor ramdisk %s type %d (%d bytes)" % (entry["name"] or "-", entry["type"], len(entry["data"])))
         if entry["type"] == RAMDISK_TYPE_RECOVERY: continue
 
-        ramdisk.extend(decompress(entry["data"]))
+        data = decompress(entry["data"])
+        efs_partition = efs_partition or efs_partition_from_ramdisk(data)
+        ramdisk.extend(data)
 
     ramdisk.extend(decompress(init_boot["ramdisk"]))
     if vendor["bootconfig"]: ramdisk.extend(bootconfig_block(vendor["bootconfig"]))
@@ -781,20 +845,30 @@ def build_boot_inputs(image_dir, output_dir, board_revision):
             handle.write(data)
 
     return {"dtb_bootargs": dtb_bootargs, "vendor_cmdline": vendor["cmdline"], "boot_cmdline": boot["cmdline"],
-            "overlay": overlay["model"], "board_revision": board_revision}
+            "overlay": overlay["model"], "board_revision": board_revision, "efs_partition": efs_partition or "efs"}
 
 
 def main():
     parser = argparse.ArgumentParser(description="Turn a Samsung SM-S916B firmware zip into dm2q-emu boot inputs and a disk")
     parser.add_argument("zip", help="SAMFW firmware zip")
-    parser.add_argument("output", help="directory for Image, ramdisk.cpio, dtb-dm2q.dtb, cmdline and disk.img")
+    parser.add_argument("output", nargs="?", help="directory for Image, ramdisk.cpio, dtb-dm2q.dtb, cmdline and disk.img")
+    parser.add_argument("--inspect", action="store_true", help="print firmware platform metadata as JSON without creating files")
     parser.add_argument("--work", help="scratch directory for unpacked archives (default: next to the zip)")
     parser.add_argument("--board-revision", type=int, default=13, help="board revision used to pick the dtbo overlay")
     parser.add_argument("--keep-work", action="store_true", help="keep the unpacked archives and images afterwards")
     arguments = parser.parse_args()
 
+    if not arguments.inspect and not arguments.output:
+        parser.error("output is required unless --inspect is used")
     if not shutil.which("lz4"): fail("lz4 is required (brew install lz4)")
     if not os.path.isfile(arguments.zip): fail("no such file " + arguments.zip)
+
+    if not arguments.inspect: step("checking firmware platform before extraction")
+    report = inspect_firmware(arguments.zip)
+    if arguments.inspect:
+        print(json.dumps(report, indent=2))
+        return
+    require_compatible_firmware(report)
 
     build = os.path.basename(arguments.zip)[:-4]
     work = arguments.work or os.path.join(os.path.dirname(os.path.abspath(arguments.zip)), "work-" + build)
@@ -828,4 +902,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, struct.error, zipfile.BadZipFile, tarfile.TarError,
+            subprocess.CalledProcessError) as error:
+        fail(str(error))

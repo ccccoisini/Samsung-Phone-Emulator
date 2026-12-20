@@ -28,6 +28,10 @@ fi
 keybox="${DM2Q_KEYBOX:-tools/macos/aosp-keybox.xml}"
 DM2Q_GPU_BACKEND="${DM2Q_GPU_BACKEND:-metal}"
 export DM2Q_GPU_BACKEND
+if [ -z "${DM2Q_EFS_PARTITION:-}" ] && [ -f "$firmware/boot.json" ]; then
+    DM2Q_EFS_PARTITION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("efs_partition", "efs"))' "$firmware/boot.json")"
+    export DM2Q_EFS_PARTITION
+fi
 exec build-macos/dm2q-emu --backend hvf --display window --samsung-rkp --arm32 --cores 8 \
     --kernel "$firmware/Image" --dtb "$firmware/dtb-dm2q.dtb" \
     --initrd "$firmware/ramdisk.cpio" --disk "$disk" --keybox "$keybox" \

@@ -1808,8 +1808,16 @@ static Types::Status OpenBackingLocked(const char* path, bool readOnly)
 
     Types::U64 efsOffset = 0;
     Types::U64 efsLength = 0;
+    const char* efsPartition = std::getenv("DM2Q_EFS_PARTITION");
+    if (!efsPartition || !efsPartition[0]) efsPartition = EfsOverlay::PARTITION;
+    if (std::strcmp(efsPartition, "efs") != 0 && std::strcmp(efsPartition, "sec_efs") != 0)
+    {
+        LOG_ERROR(Log::Category::Device, "ufs: DM2Q_EFS_PARTITION must be efs or sec_efs");
+        CloseBackingLocked();
+        return Types::Status::InvalidArgument;
+    }
 
-    if (UfsLayout::FindRange(EfsOverlay::PARTITION, efsOffset, efsLength) &&
+    if (UfsLayout::FindRange(efsPartition, efsOffset, efsLength) &&
         !EfsOverlay::Attach(backingPathStorage, backingReadOnly, efsOffset, efsLength, ImageRead))
     {
         LOG_ERROR(Log::Category::Device, "ufs: the efs overlay for %s could not be opened", backingPathStorage);
